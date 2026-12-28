@@ -353,7 +353,7 @@ def syntaxErr():
         + "[ optional: method=<get | head | patch | post | put | delete> datafield=<datafield> "\
         + "data=<data> debug=<true | false> splunkauth=<true | false> "\
         + "splunkpasswdname=<username_in_passwordsconf> splunkpasswdcontext=<appcontext> timeout=<float> "\
-        + "token=<splunk_auth_token> ]"
+        + "proxy=<proxy_url> proxy_auth=<user:pass> token=<splunk_auth_token> ]"
     splunk.Intersplunk.generateErrorResults(str(e))
     logger.error(str(e) + ". Traceback: " + str(stack))
 
