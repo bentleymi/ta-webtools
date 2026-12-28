@@ -6,10 +6,11 @@ import time
 import re
 import json
 import urllib3
+from urllib.parse import quote
 import requests
 from requests.structures import CaseInsensitiveDict
 from functools import lru_cache
-from typing import List, Dict, Tuple, Optional, Union, Any
+from typing import Callable, List, Dict, Tuple, Optional, Union, Any
 import splunk.Intersplunk
 import splunk.mining.dcutils as dcu
 from splunk.clilib import cli_common as cli
@@ -166,6 +167,72 @@ def get_proxy_settings() -> Dict[str, str]:
             if env_setting is not None:
                 proxy_settings[k] = env_setting
     return proxy_settings
+
+def resolve_proxy(
+    proxy_option: Optional[str],
+    proxy_conf: Optional[Dict[str, str]],
+    get_credential: Callable[[str], Optional[Tuple[str, str]]],
+    fallback: Callable[[], Optional[Dict[str, str]]],
+) -> Optional[Dict[str, str]]:
+    """Resolve the proxy settings for a request, in priority order.
+
+    1. ``proxy_option`` — a one-off ``proxy=<url>`` search override (URL only, never creds).
+    2. ``proxy_conf`` — the app's ``[proxy]`` conf stanza. Applied when ``server`` is set and
+       ``enable`` is not false. If ``credential`` names a Splunk credential, its username and
+       password are resolved via ``get_credential`` (the encrypted passwords.conf store) and
+       embedded, URL-encoded, into the proxy URL.
+    3. ``fallback`` — the system-wide proxy (server.conf proxyConfig / environment variables).
+
+    :return: a requests-style ``{'http': ..., 'https': ...}`` proxies dict, or None.
+    """
+    if isinstance(proxy_option, str) and proxy_option.strip():
+        url = proxy_option.strip()
+        return {"http": url, "https": url}
+
+    if proxy_conf:
+        enable = str(proxy_conf.get("enable", "true")).strip().lower() not in ("false", "0", "no", "off")
+        server = str(proxy_conf.get("server", "")).strip()
+        if enable and server:
+            ptype = str(proxy_conf.get("type", "http")).strip().lower() or "http"
+            port = str(proxy_conf.get("port", "")).strip()
+            hostport = f"{server}:{port}" if port else server
+            credential = str(proxy_conf.get("credential", "")).strip()
+            if credential:
+                cred = get_credential(credential)
+                if cred:
+                    user, password = cred
+                    hostport = f"{quote(str(user), safe='')}:{quote(str(password), safe='')}@{hostport}"
+            url = f"{ptype}://{hostport}"
+            return {"http": url, "https": url}
+
+    return fallback()
+
+def get_credential(
+    username: str,
+    context: str = "-",
+    sessionKey: Optional[str] = None,
+) -> Optional[Tuple[str, str]]:
+    """Resolve a Splunk credential from the encrypted ``passwords.conf`` store.
+
+    Performs the same REST lookup the ``splunkpasswdname`` option uses. Returns
+    ``(username, clear_password)`` on success, or ``None`` if the credential
+    cannot be read (REST error, empty result, or no entry matching ``username``).
+    The caller decides how to handle ``None``.
+    """
+    headers = build_auth_headers(sessionKey=sessionKey) if sessionKey else {}
+    hostname = socket.gethostname() or 'localhost'
+    url = url_templates['passwords'] % (hostname, context, username)
+    try:
+        json_res = requests.get(url, verify=False, headers=headers).json()
+    except Exception:
+        return None
+    for entry in (json_res.get('entry') or []):
+        content = entry.get('content') or {}
+        if content.get('username') == username:
+            clear_password = content.get('clear_password')
+            if clear_password is not None:
+                return (username, clear_password)
+    return None
 
 @lru_cache(maxsize=1)
 def extract_url_host(url: str) -> str:
@@ -353,7 +420,7 @@ def syntaxErr():
         + "[ optional: method=<get | head | patch | post | put | delete> datafield=<datafield> "\
         + "data=<data> debug=<true | false> splunkauth=<true | false> "\
         + "splunkpasswdname=<username_in_passwordsconf> splunkpasswdcontext=<appcontext> timeout=<float> "\
-        + "proxy=<proxy_url> proxy_auth=<user:pass> token=<splunk_auth_token> ]"
+        + "proxy=<proxy_url> token=<splunk_auth_token> ]"
     splunk.Intersplunk.generateErrorResults(str(e))
     logger.error(str(e) + ". Traceback: " + str(stack))
 
@@ -507,32 +574,32 @@ def execute():
         auth: Optional[tuple] = (user, passwd) if user and passwd else None
 
         # Proxy logic
-        proxy_server = options.get('proxy')
-        proxy_auth = options.get('proxy_auth')
-        # Normalize with get_proxy_settings format
-        if isinstance(proxy_server, str) and len(proxy_server.strip()) > 0:
-            proxies: Dict[str, str] = {
-                'http': proxy_server,
-                'https': proxy_server
-            }
-        else:
-            proxies = get_proxy_settings()
+        # proxy_auth (plaintext credentials in the search) has been removed for
+        # security. Proxy credentials now come from Splunk's encrypted passwords.conf
+        # (the built-in Credentials page) via the [proxy] credential field, and the
+        # proxy server from the [proxy] stanza of ta_webtools_settings.conf.
+        if 'proxy_auth' in options:
+            errorMsg(
+                "proxy_auth has been removed for security (plaintext credentials in searches). "
+                "Create the proxy credential in Splunk's Credentials page (passwords.conf), then "
+                "set 'credential' and 'server' in the [proxy] stanza of ta_webtools_settings.conf."
+            )
+            return
 
-        # Edit proxy settings to add the supplied authentication
-        # TODO: Support a Splunk password store credential, potentially dynamic (based on site/domain)
-        if proxies:
-            if isinstance(proxy_auth, str) and ':' in proxy_auth:
-                try:
-                    proxy_user, proxy_pass = str(proxy_auth).split(':')
-                    if 'http' in proxies and isinstance(proxies['http'], str):
-                        proxies['http'] = proxies['http'].replace('://', f'://{proxy_user}:{proxy_pass}@')
-                    if 'https' in proxies and isinstance(proxies['https'], str):
-                        proxies['https'] = proxies['https'].replace('://', f'://{proxy_user}:{proxy_pass}@')
-                except ValueError as e:
-                    errorMsg(f"Invalid proxy_auth format. Must be in the format 'user:pass': {e}")
-            elif isinstance(proxy_auth, str) and len(proxy_auth) > 0:
-                errorMsg("Invalid proxy_auth format. Must be in the format 'user:pass'")
-                sys.exit(1)
+        # Optional [proxy] stanza from the app settings conf. getConfStanza raises
+        # ParsingError when the stanza is absent, which simply means "no conf proxy".
+        try:
+            proxy_conf: Optional[Dict[str, str]] = cli.getConfStanza('ta_webtools_settings', 'proxy')
+        except Exception:
+            proxy_conf = None
+
+        _proxy_sessionKey = settings.get('sessionKey')
+        proxies: Dict[str, str] = resolve_proxy(
+            proxy_option=options.get('proxy'),
+            proxy_conf=proxy_conf,
+            get_credential=lambda name: get_credential(name, '-', _proxy_sessionKey),
+            fallback=get_proxy_settings,
+        ) or {}
 
         ran_request = False
         for result in results:
