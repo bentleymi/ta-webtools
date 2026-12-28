@@ -284,7 +284,7 @@ def http_request(
         if method in ["get", "head"] and payload is not None:
             payload_field = 'params'
         elif payload is not None:
-            payload_field = 'data'
+            payload_field = 'json' if isinstance(payload, (dict, list)) else 'data'
 
         req_args: Dict[str, Union[str, int, tuple, Dict]] = {
             "url": url,
@@ -597,21 +597,22 @@ def execute():
                     except Exception:
                         data = data_text
             
-            if isinstance(data, dict):
-                # Handle parsed object data before applying it as a payload
-                # Create the header object to apply/add to headers
+            _method_norm = METHOD_ALIASES.get(str(method).lower(), str(method).lower())
+            if isinstance(data, (dict, list)) and _method_norm not in ("get", "head"):
+                # JSON body: let requests serialize via json= and default the
+                # Content-Type to application/json unless the user set one.
+                # Content-Length is left to requests/urllib3 (manual length is
+                # wrong for non-JSON bodies and int header values are rejected
+                # by modern requests).
                 ct_header = {
-                    'Content-Type': 'application/json',
-                    'Content-Length': len(json.dumps(data))
+                    'Content-Type': 'application/json'
                 }
-                # Set the Content-Type header to application/json (if not already set)
-                if isinstance(headers, dict):
-                    headers_content_type_set = False
-                    for k in headers:
-                        if k.lower() == 'content-type':
-                            headers_content_type_set = True
-                    if not headers_content_type_set:
-                        headers.update(ct_header)
+                headers_content_type_set = False
+                for k in headers:
+                    if k.lower() == 'content-type':
+                        headers_content_type_set = True
+                if not headers_content_type_set:
+                    headers.update(ct_header)
 
             curl_result = {}
             ran_request = False
