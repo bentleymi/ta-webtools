@@ -9,6 +9,7 @@ import urllib3
 from urllib.parse import quote
 import requests
 from requests.structures import CaseInsensitiveDict
+from requests.utils import should_bypass_proxies
 from functools import lru_cache
 from typing import Callable, List, Dict, Tuple, Optional, Union, Any
 import splunk.Intersplunk
@@ -173,6 +174,7 @@ def resolve_proxy(
     proxy_conf: Optional[Dict[str, str]],
     get_credential: Callable[[str], Optional[Tuple[str, str]]],
     fallback: Callable[[], Optional[Dict[str, str]]],
+    noproxy: Optional[str] = None,
 ) -> Optional[Dict[str, str]]:
     """Resolve the proxy settings for a request, in priority order.
 
@@ -183,13 +185,16 @@ def resolve_proxy(
        embedded, URL-encoded, into the proxy URL.
     3. ``fallback`` — the system-wide proxy (server.conf proxyConfig / environment variables).
 
-    :return: a requests-style ``{'http': ..., 'https': ...}`` proxies dict, or None.
+    Hosts that bypass the proxy (``no_proxy``) are merged from the fallback result, the conf
+    stanza's ``no_proxy`` field, and ``noproxy`` (the ``noproxy=`` search option, per #30).
+
+    :return: a requests-style proxies dict, or None when no proxy applies.
     """
+    proxies: Optional[Dict[str, str]] = None
     if isinstance(proxy_option, str) and proxy_option.strip():
         url = proxy_option.strip()
-        return {"http": url, "https": url}
-
-    if proxy_conf:
+        proxies = {"http": url, "https": url}
+    elif proxy_conf:
         enable = str(proxy_conf.get("enable", "true")).strip().lower() not in ("false", "0", "no", "off")
         server = str(proxy_conf.get("server", "")).strip()
         if enable and server:
@@ -203,9 +208,26 @@ def resolve_proxy(
                     user, password = cred
                     hostport = f"{quote(str(user), safe='')}:{quote(str(password), safe='')}@{hostport}"
             url = f"{ptype}://{hostport}"
-            return {"http": url, "https": url}
+            proxies = {"http": url, "https": url}
 
-    return fallback()
+    if proxies is None:
+        proxies = fallback()
+    # Copy so we never mutate an lru_cache'd fallback result.
+    proxies = dict(proxies) if proxies else {}
+
+    # Merge no_proxy hosts: fallback's no_proxy + conf no_proxy + noproxy option.
+    no_proxy: List[str] = []
+    for source in (proxies.get("no_proxy"),
+                   proxy_conf.get("no_proxy") if isinstance(proxy_conf, dict) else None,
+                   noproxy):
+        for host in str(source or "").split(","):
+            host = host.strip()
+            if host and host not in no_proxy:
+                no_proxy.append(host)
+    if no_proxy:
+        proxies["no_proxy"] = ",".join(no_proxy)
+
+    return proxies or None
 
 def get_credential(
     username: str,
@@ -340,12 +362,21 @@ def http_request(
             verify = False
             urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
             if proxies:
-                # Set no_proxy to ignore localhost and loopback IP range
-                if proxies.get("no_proxy") is None:
-                    proxies.update({"no_proxy": f"{socket.gethostname()},{','.join(LOCAL_HOSTS)}"})
+                # Ensure localhost/loopback always bypasses the proxy, merged with any
+                # no_proxy hosts already resolved (noproxy= option, [proxy] no_proxy, server.conf).
+                _np = [p.strip() for p in str(proxies.get("no_proxy") or "").split(",") if p.strip()]
+                for _h in [socket.gethostname()] + list(LOCAL_HOSTS):
+                    if _h and _h not in _np:
+                        _np.append(_h)
+                proxies["no_proxy"] = ",".join(_np)
         if proxies and proxies.get("no_proxy") is not None:
             # TODO: Make this work
             os.environ['no_proxy'] = proxies.get("no_proxy", "")
+        # requests applies explicitly-passed proxies regardless of no_proxy, so when this
+        # URL should bypass the proxy (matches noproxy=, [proxy] no_proxy, or localhost),
+        # drop the scheme proxies for it to force a direct connection.
+        if proxies and proxies.get("no_proxy") and should_bypass_proxies(url, proxies.get("no_proxy")):
+            proxies = {"no_proxy": proxies["no_proxy"]}
 
 
         if method in ["get", "head"] and payload is not None:
@@ -417,10 +448,11 @@ def syntaxErr():
     """
     stack =  traceback.format_exc()
     e = "syntax: | curl [ choice: uri=<uri> OR urifield=<urifield> ] " \
-        + "[ optional: method=<get | head | patch | post | put | delete> datafield=<datafield> "\
-        + "data=<data> debug=<true | false> splunkauth=<true | false> "\
+        + "[ optional: method=<get | head | patch | post | put | delete> methodfield=<field_name> "\
+        + "datafield=<datafield> data=<data> debug=<true | false> splunkauth=<true | false> "\
+        + "verifyssl=<true | false> clientcert=<path> certkey=<path> "\
         + "splunkpasswdname=<username_in_passwordsconf> splunkpasswdcontext=<appcontext> timeout=<float> "\
-        + "proxy=<proxy_url> token=<splunk_auth_token> ]"
+        + "proxy=<proxy_url> noproxy=<host1,host2> token=<bearer_token> ]"
     splunk.Intersplunk.generateErrorResults(str(e))
     logger.error(str(e) + ". Traceback: " + str(stack))
 
@@ -599,6 +631,7 @@ def execute():
             proxy_conf=proxy_conf,
             get_credential=lambda name: get_credential(name, '-', _proxy_sessionKey),
             fallback=get_proxy_settings,
+            noproxy=options.get('noproxy'),
         ) or {}
 
         ran_request = False
